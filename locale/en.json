@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Account Balance Pill",
-    "description": "Shows the DeepSeek account's remaining balance in the composer bottom bar and keeps it up to date."
+    "title": "Account Balance & Session Cost",
+    "description": "Shows the DeepSeek account's remaining balance and estimates the token cost of the current session from the shipped rate tables; custom models are never priced."
   }
 }

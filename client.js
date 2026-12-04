@@ -1,13 +1,23 @@
 /**
- * Account balance pill — shows the DeepSeek account's remaining balance in the
- * composer dock, i.e. the bottom-bar row that already carries the turn/step and
- * token-usage stat pills next to the context ring.
+ * Account balance + session cost pills — shown in the composer dock, i.e. the
+ * bottom-bar row that already carries the turn/step and token-usage stat pills
+ * next to the context ring.
  *
- * The read goes through the shipped account Remote
- * (`remote.account.getBalance`), the very call the Settings > Account panel
- * uses, so no credential ever reaches the client and no private store is
- * touched. Every dependency is treated as optional: when the Remote, the
- * account grant or the dock slot itself is absent, the pill stays hidden
+ * Two independent entries share this module:
+ *
+ * 1. **Balance** reads through the shipped account Remote
+ *    (`remote.account.getBalance`), the very call Settings > Account uses, so
+ *    no credential ever reaches the client and no private store is touched.
+ *
+ * 2. **Session cost** reads `/api/account-balance-pill/session-cost` served by
+ *    this bundle's Host half. That number covers the SHIPPED routes only: the
+ *    official DeepSeek routes (CNY, peak/off-peak) and the built-in third-party
+ *    providers of the shipped catalog (USD). A model the user added to their own
+ *    profile is not priced at all, and a session that only used such a model
+ *    shows no cost pill rather than a fake ¥0.
+ *
+ * Every dependency is treated as optional: when the Remote, the account grant,
+ * the cost endpoint or the dock slot itself is absent, the pill stays hidden
  * instead of disturbing the dock. A late-arriving Remote is picked up through
  * `ctx.inject`, a completed turn through the optional `useProjection` prop.
  */
@@ -19,8 +29,10 @@ window.__ModuleLoader__.load({
 
     const NS = 'accountBalance';
     const ENTRY_ID = 'account-balance';
+    const COST_ENTRY_ID = 'session-cost';
     const SLOT = 'conversation.composer.dock';
     const STYLE_ID = 'dsh-account-balance-pill/Pill.module.css';
+    const COST_PATH = '/plugins/dsh-account-balance-pill/session-cost';
 
     const DEFAULT_INTERVAL_MS = 30000;
     const MIN_INTERVAL_MS = 5000;
@@ -30,6 +42,8 @@ window.__ModuleLoader__.load({
     const RETRY_BASE_MS = 4000;
     const RETRY_MAX_MS = 60000;
     const TURN_DEBOUNCE_MS = 1500;
+    const COST_DEBOUNCE_MS = 800;
+    const COST_INTERVAL_MS = 30000;
 
     // ---------------------------------------------------------------- text --
     // Registered into the Client locale service under `accountBalance`.
@@ -42,6 +56,18 @@ window.__ModuleLoader__.load({
         updatedAt: '更新于 {time}',
         refresh: '点击刷新',
         failed: '余额读取失败，正在重试',
+        costLabel: '本会话 {amount}',
+        costTitle: '本次会话费用估算',
+        costEstimate: '估算值，按官方价目表计算',
+        costRatesDeepSeek: 'DeepSeek 官方路由：人民币，峰谷分时',
+        costRatesCatalog: '内置第三方提供商：美元，官网上架价',
+        costTokens: 'Token 合计 {total}（未命中 {input} · 命中 {read} · 输出 {output}）',
+        costPeak: '高峰 {tokens} token · {cost}',
+        costOffpeak: '空闲 {tokens} token · {cost}',
+        costNoModel: '仅统计官方内置模型，自定义模型不计费',
+        costUnpriced: '已跳过 {count} 个自定义模型',
+        costPending: '本会话暂无内置模型的用量',
+        costFailed: '费用读取失败，正在重试',
       },
       en: {
         label: 'Balance',
@@ -51,6 +77,18 @@ window.__ModuleLoader__.load({
         updatedAt: 'Updated {time}',
         refresh: 'Click to refresh',
         failed: 'Balance read failed, retrying',
+        costLabel: 'Session {amount}',
+        costTitle: 'Estimated cost of this session',
+        costEstimate: 'Estimate, priced from the shipped rate tables',
+        costRatesDeepSeek: 'Official DeepSeek routes: CNY, peak/off-peak',
+        costRatesCatalog: 'Built-in third-party providers: USD, catalog list price',
+        costTokens: 'Tokens {total} (miss {input} · hit {read} · out {output})',
+        costPeak: 'Peak {tokens} tokens · {cost}',
+        costOffpeak: 'Off-peak {tokens} tokens · {cost}',
+        costNoModel: 'Shipped models only; custom models are not priced',
+        costUnpriced: '{count} custom model(s) skipped',
+        costPending: 'No shipped-model usage in this session yet',
+        costFailed: 'Cost read failed, retrying',
       },
     };
 
@@ -66,6 +104,8 @@ window.__ModuleLoader__.load({
       '.dsabp-pill[data-busy="true"]{opacity:.75}',
       '.dsabp-icon{flex:none;width:14px;height:14px}',
       '.dsabp-label{overflow:hidden;text-overflow:ellipsis;min-width:0}',
+      '.dsabp-cost[data-error="true"]{opacity:.55}',
+      '.dsabp-cost-split{color:var(--dsw-alias-label-quaternary,#a3a3a3);margin-left:2px}',
     ].join('');
 
     if (typeof document !== 'undefined' && document.querySelector('style[data-plugin-css=' + JSON.stringify(STYLE_ID) + ']') === null) {
@@ -192,6 +232,107 @@ window.__ModuleLoader__.load({
       } catch (error) {
         return '';
       }
+    }
+
+    // ------------------------------------------------------------ cost text --
+    /** Group the integer digits of a plain number string. */
+    function groupDigits(text) {
+      const parts = String(text).split('.');
+      const integer = Number(parts[0]);
+      const grouped = Number.isFinite(integer) ? integer.toLocaleString() : parts[0];
+      return parts.length > 1 ? grouped + '.' + parts[1] : grouped;
+    }
+
+    /**
+     * Format an estimated amount the way a bill is read.
+     *
+     * A whole-unit amount keeps 2 decimals (`¥12.34`). Anything under one unit
+     * is shown with up to 4 decimals, trailing zeros trimmed but never below 2,
+     * so a cheap turn reads `¥0.0182` instead of the misleading `¥0.02`. A
+     * non-zero amount never collapses to `¥0.00`.
+     */
+    function formatCost(value, currency) {
+      const symbol = CURRENCY_SYMBOLS[currency];
+      const prefix = symbol === undefined ? currency + ' ' : symbol;
+      if (typeof value !== 'number' || !Number.isFinite(value)) return prefix + '--';
+      if (value === 0) return prefix + '0.00';
+      const magnitude = Math.abs(value);
+      let text;
+      if (magnitude >= 1) {
+        text = magnitude.toFixed(2);
+      } else {
+        text = magnitude.toFixed(4).replace(/(\.\d{2})0+$/, '$1');
+      }
+      const body = groupDigits(text);
+      return (value < 0 ? '-' : '') + prefix + body;
+    }
+
+    /** Format a token count with thousands separators. */
+    function formatTokens(value) {
+      const n = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0;
+      try {
+        return n.toLocaleString();
+      } catch (error) {
+        return String(n);
+      }
+    }
+
+    /** Coerce any wallet/currency payload field to a finite non-negative number. */
+    function numberOr0(value) {
+      const n = Number(value);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    }
+
+    /**
+     * Keep only rows this module can display: a currency, a model label and a
+     * finite cost. The Host already drops custom models; this is the client's
+     * own guard against a partial or malformed payload.
+     */
+    function normalizeCostRows(rows) {
+      const result = [];
+      if (!Array.isArray(rows)) return result;
+      for (let index = 0; index < rows.length; index += 1) {
+        const row = rows[index];
+        if (row === null || typeof row !== 'object') continue;
+        const currency = typeof row.currency === 'string' ? row.currency.toUpperCase() : '';
+        if (!/^[A-Z]{3}$/.test(currency)) continue;
+        const provider = typeof row.provider === 'string' ? row.provider : '';
+        const model = typeof row.model === 'string' ? row.model : '';
+        if (model === '') continue;
+        const cost = Number(row.cost);
+        if (!Number.isFinite(cost)) continue;
+        result.push({
+          provider,
+          model,
+          currency,
+          cost,
+          tokens: numberOr0(row.tokens),
+          inputTokens: numberOr0(row.inputTokens),
+          outputTokens: numberOr0(row.outputTokens),
+          cacheReadTokens: numberOr0(row.cacheReadTokens),
+          peakTokens: numberOr0(row.peakTokens),
+          offpeakTokens: numberOr0(row.offpeakTokens),
+          peakCost: numberOr0(row.peakCost),
+          offpeakCost: numberOr0(row.offpeakCost),
+        });
+      }
+      return result;
+    }
+
+    /** Keep the per-currency totals of a payload, in payload order. */
+    function normalizeCostTotals(totals) {
+      const result = [];
+      if (!Array.isArray(totals)) return result;
+      for (let index = 0; index < totals.length; index += 1) {
+        const total = totals[index];
+        if (total === null || typeof total !== 'object') continue;
+        const currency = typeof total.currency === 'string' ? total.currency.toUpperCase() : '';
+        if (!/^[A-Z]{3}$/.test(currency)) continue;
+        const cost = Number(total.cost);
+        if (!Number.isFinite(cost)) continue;
+        result.push({ currency, cost });
+      }
+      return result;
     }
 
     // --------------------------------------------------------------- store --
@@ -493,6 +634,282 @@ window.__ModuleLoader__.load({
       return { subscribe, getSnapshot, activate, deactivate, noticeSteps, wake, refresh, dispose };
     }
 
+    // ---------------------------------------------------------- cost store --
+    /**
+     * One shared session-cost store.
+     *
+     * It polls the Host endpoint while at least one pill is mounted, refetches
+     * right after a turn settles (a completed turn is exactly when a new
+     * settlement lands) and on focus/visibility, and keeps the last good report
+     * visible when a read fails. The session id comes from the slot's
+     * `useSession`; when there is no current session the store simply idles.
+     */
+    function createCostStore(ctx) {
+      let snapshot = Object.freeze({
+        phase: 'idle',
+        sessionId: null,
+        totals: [],
+        rows: [],
+        tokens: null,
+        unpriced: [],
+        updatedAt: 0,
+        busy: false,
+        error: false,
+      });
+      const listeners = new Set();
+      let intervalTimer = null;
+      let retryTimer = null;
+      let turnTimer = null;
+      let visibilityHandler = null;
+      let focusHandler = null;
+      let activeCount = 0;
+      let disposed = false;
+      let inflight = null;
+      let lastAttemptAt = 0;
+      let lastSuccessAt = 0;
+      let failures = 0;
+      let lastSteps = -1;
+      let loggedUnavailable = false;
+
+      const publish = (patch) => {
+        snapshot = Object.freeze(Object.assign({}, snapshot, patch));
+        listeners.forEach((listener) => {
+          try {
+            listener();
+          } catch (error) {
+            console.error('[account-balance-pill] cost listener failed', error);
+          }
+        });
+      };
+
+      const getSnapshot = () => snapshot;
+      const subscribe = (listener) => {
+        if (typeof listener !== 'function') return () => {};
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      };
+
+      const clearRetry = () => {
+        if (retryTimer !== null) {
+          window.clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+      };
+
+      const scheduleRetry = () => {
+        clearRetry();
+        if (disposed) return;
+        const backoff = RETRY_BASE_MS * Math.pow(2, Math.min(failures, 4));
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          refresh('retry');
+        }, Math.min(RETRY_MAX_MS, backoff));
+      };
+
+      const read = async (sessionId) => {
+        if (typeof fetch !== 'function') return { kind: 'unavailable' };
+        const response = await fetch(COST_PATH + '?session=' + encodeURIComponent(sessionId), {
+          headers: { accept: 'application/json' },
+          credentials: 'same-origin',
+        });
+        if (response.status === 404) return { kind: 'unknown-session' };
+        if (!response.ok) return { kind: 'failed' };
+        let payload;
+        try {
+          payload = await response.json();
+        } catch (error) {
+          return { kind: 'failed' };
+        }
+        if (payload === null || typeof payload !== 'object' || payload.ok !== true) return { kind: 'failed' };
+        const totalPayload = payload.tokens !== null && typeof payload.tokens === 'object' ? payload.tokens : null;
+        return {
+          kind: 'ready',
+          totals: normalizeCostTotals(payload.totals),
+          rows: normalizeCostRows(payload.rows),
+          tokens: totalPayload === null
+            ? null
+            : {
+              total: numberOr0(totalPayload.tokens),
+              input: numberOr0(totalPayload.inputTokens),
+              output: numberOr0(totalPayload.outputTokens),
+              cacheRead: numberOr0(totalPayload.cacheReadTokens),
+            },
+          unpriced: Array.isArray(payload.unpriced) ? payload.unpriced.filter((entry) => typeof entry === 'string') : [],
+        };
+      };
+
+      const refresh = (reason) => {
+        const sessionId = snapshot.sessionId;
+        if (disposed || sessionId === null || sessionId === '') return Promise.resolve();
+        if (inflight !== null) return inflight;
+        const now = Date.now();
+        // A manual refresh and a session switch ask a DIFFERENT question, so the
+        // spacing window that exists to spare the Host on ticks does not apply.
+        const bypassSpacing = reason === 'manual' || reason === 'session';
+        if (!bypassSpacing && now - lastAttemptAt < MIN_REQUEST_SPACING_MS) return Promise.resolve();
+        lastAttemptAt = now;
+        inflight = (async () => {
+          publish({ busy: true });
+          try {
+            const outcome = await read(sessionId);
+            if (disposed || snapshot.sessionId !== sessionId) return;
+            if (outcome.kind === 'ready') {
+              failures = 0;
+              lastSuccessAt = Date.now();
+              clearRetry();
+              publish({
+                phase: outcome.rows.length > 0 ? 'ready' : 'empty',
+                totals: outcome.totals,
+                rows: outcome.rows,
+                tokens: outcome.tokens,
+                unpriced: outcome.unpriced,
+                updatedAt: lastSuccessAt,
+                busy: false,
+                error: false,
+              });
+            } else if (outcome.kind === 'unavailable') {
+              if (!loggedUnavailable) {
+                loggedUnavailable = true;
+                console.info('[account-balance-pill] session cost endpoint is unavailable; the pill stays hidden');
+              }
+              publish({ phase: 'idle', busy: false });
+              scheduleRetry();
+            } else if (outcome.kind === 'unknown-session') {
+              failures = 0;
+              publish({ phase: 'empty', totals: [], rows: [], tokens: null, unpriced: [], busy: false, error: false });
+              scheduleRetry();
+            } else {
+              failures += 1;
+              publish({ phase: snapshot.rows.length > 0 ? 'ready' : 'error', busy: false, error: true });
+              scheduleRetry();
+            }
+          } catch (error) {
+            if (disposed) return;
+            failures += 1;
+            publish({ phase: snapshot.rows.length > 0 ? 'ready' : 'error', busy: false, error: true });
+            scheduleRetry();
+            if (failures === 1) console.warn('[account-balance-pill] session cost read failed', error);
+          } finally {
+            inflight = null;
+          }
+        })();
+        return inflight;
+      };
+
+      /** Point the store at one session; a different id resets the report. */
+      const setSession = (sessionId) => {
+        const next = typeof sessionId === 'string' ? sessionId : null;
+        if (snapshot.sessionId === next) return;
+        publish({
+          sessionId: next,
+          phase: 'idle',
+          totals: [],
+          rows: [],
+          tokens: null,
+          unpriced: [],
+          updatedAt: 0,
+          error: false,
+        });
+        failures = 0;
+        lastSteps = -1;
+        clearRetry();
+        if (next !== null && next !== '' && activeCount > 0) refresh('session');
+      };
+
+      const startTimers = () => {
+        if (intervalTimer !== null) return;
+        intervalTimer = window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          refresh('interval');
+        }, COST_INTERVAL_MS);
+      };
+
+      const stopTimers = () => {
+        if (intervalTimer !== null) {
+          window.clearInterval(intervalTimer);
+          intervalTimer = null;
+        }
+        clearRetry();
+        if (turnTimer !== null) {
+          window.clearTimeout(turnTimer);
+          turnTimer = null;
+        }
+      };
+
+      const attachListeners = () => {
+        if (typeof document !== 'undefined' && visibilityHandler === null) {
+          visibilityHandler = () => {
+            if (document.visibilityState === 'visible' && Date.now() - lastSuccessAt > FRESH_MS) refresh('visible');
+          };
+          document.addEventListener('visibilitychange', visibilityHandler);
+        }
+        if (typeof window !== 'undefined' && focusHandler === null) {
+          focusHandler = () => {
+            if (Date.now() - lastSuccessAt > FRESH_MS) refresh('focus');
+          };
+          window.addEventListener('focus', focusHandler);
+        }
+      };
+
+      const detachListeners = () => {
+        if (visibilityHandler !== null && typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', visibilityHandler);
+          visibilityHandler = null;
+        }
+        if (focusHandler !== null && typeof window !== 'undefined') {
+          window.removeEventListener('focus', focusHandler);
+          focusHandler = null;
+        }
+      };
+
+      const activate = () => {
+        if (disposed) return;
+        activeCount += 1;
+        if (activeCount > 1) return;
+        attachListeners();
+        startTimers();
+        refresh('mount');
+      };
+
+      const deactivate = () => {
+        if (activeCount === 0) return;
+        activeCount -= 1;
+        if (activeCount > 0) return;
+        detachListeners();
+        stopTimers();
+      };
+
+      /**
+       * A completed turn is when a new settlement lands: refetch shortly after
+       * the step counter moves, coalescing bursts into one request.
+       */
+      const noticeSteps = (steps) => {
+        if (typeof steps !== 'number' || !Number.isFinite(steps) || steps < 0) return;
+        if (lastSteps < 0) {
+          lastSteps = steps;
+          return;
+        }
+        if (steps === lastSteps) return;
+        lastSteps = steps;
+        if (turnTimer !== null) return;
+        turnTimer = window.setTimeout(() => {
+          turnTimer = null;
+          refresh('turn');
+        }, COST_DEBOUNCE_MS);
+      };
+
+      const dispose = () => {
+        disposed = true;
+        stopTimers();
+        detachListeners();
+        listeners.clear();
+      };
+
+      return { subscribe, getSnapshot, activate, deactivate, setSession, noticeSteps, refresh, dispose };
+    }
+
     // -------------------------------------------------------------- render --
     /** Fallback for a React without useSyncExternalStore (18+ ships it). */
     function useSnapshot(store) {
@@ -527,6 +944,27 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** A coiled-coin mark: this pill prices a session, it is not a wallet. */
+    function CostIcon() {
+      return h(
+        'svg',
+        {
+          className: 'dsabp-icon',
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': true,
+          focusable: false,
+        },
+        h('circle', { cx: 12, cy: 12, r: 8.25 }),
+        h('path', { d: 'M9 12h6M12 9v6' }),
+        h('path', { d: 'M12 3.75v1.5M12 18.75v1.5' }),
+      );
+    }
+
     const FALLBACK_SNAPSHOT = Object.freeze({ phase: 'idle', wallets: [], bonusWallets: [], updatedAt: 0, busy: false, error: false });
     const FALLBACK_STORE = Object.freeze({
       subscribe() {
@@ -537,6 +975,31 @@ window.__ModuleLoader__.load({
       },
       activate() {},
       deactivate() {},
+      noticeSteps() {},
+      refresh() {},
+    });
+
+    const FALLBACK_COST_SNAPSHOT = Object.freeze({
+      phase: 'idle',
+      sessionId: null,
+      totals: [],
+      rows: [],
+      tokens: null,
+      unpriced: [],
+      updatedAt: 0,
+      busy: false,
+      error: false,
+    });
+    const FALLBACK_COST_STORE = Object.freeze({
+      subscribe() {
+        return () => {};
+      },
+      getSnapshot() {
+        return FALLBACK_COST_SNAPSHOT;
+      },
+      activate() {},
+      deactivate() {},
+      setSession() {},
       noticeSteps() {},
       refresh() {},
     });
@@ -619,6 +1082,122 @@ window.__ModuleLoader__.load({
 
     const MemoBalancePill = React.memo(BalancePill);
 
+    /**
+     * The session-cost pill.
+     *
+     * It renders only when the Host priced at least one SHIPPED model for this
+     * session. A session that ran entirely on a user-declared route has no
+     * priced row, so the pill stays away instead of claiming ¥0.00 — the whole
+     * point of the feature is a number the user can trust.
+     */
+    function CostPill(props) {
+      const provided = props.store;
+      const hasStore = provided !== null && typeof provided === 'object' && typeof provided.subscribe === 'function' && typeof provided.getSnapshot === 'function';
+      const store = hasStore ? provided : FALLBACK_COST_STORE;
+      const t = props.t;
+      const useProjection = props.useProjection;
+      const useSession = props.useSession;
+      const snapshot = useSnapshot(store);
+
+      // The slot is session-scoped, so the framework hands the current session
+      // id straight to the entry; `useSession` is kept as a fallback for a
+      // runtime that only exposes the selector hook.
+      let sessionId = typeof props.sessionId === 'string' && props.sessionId !== '' ? props.sessionId : null;
+      if (sessionId === null && typeof useSession === 'function') {
+        try {
+          const value = useSession((state) => (state === null || state === undefined ? undefined : state.sessionId));
+          if (typeof value === 'string' && value !== '') sessionId = value;
+        } catch (error) {
+          sessionId = null;
+        }
+      }
+
+      const projected = typeof useProjection === 'function' ? useProjection('sessionStats') : undefined;
+      const steps = projected !== null && typeof projected === 'object' && typeof projected.steps === 'number' ? projected.steps : -1;
+
+      React.useEffect(() => {
+        store.setSession(sessionId);
+      }, [store, sessionId]);
+      React.useEffect(() => {
+        store.noticeSteps(steps);
+      }, [store, steps]);
+      React.useEffect(() => {
+        store.activate();
+        return () => {
+          store.deactivate();
+        };
+      }, [store]);
+
+      const text = (key, params) => {
+        const fallback = interpolate(dictionaries.en[key], params);
+        if (typeof t !== 'function') return fallback;
+        let translated;
+        try {
+          translated = params === undefined ? t(key) : t(key, params);
+        } catch (error) {
+          return fallback;
+        }
+        return typeof translated === 'string' && translated !== '' && translated !== key ? translated : fallback;
+      };
+
+      if (snapshot.phase !== 'ready') return null;
+      const totals = snapshot.totals;
+      if (totals.length === 0) return null;
+
+      const amountText = totals.map((entry) => formatCost(entry.cost, entry.currency)).join(' + ');
+      const label = text('costLabel', { amount: amountText });
+
+      const titleParts = [text('costTitle') + ' · ' + amountText, text('costEstimate')];
+      const tokens = snapshot.tokens;
+      if (tokens !== null && tokens.total > 0) {
+        titleParts.push(text('costTokens', {
+          total: formatTokens(tokens.total),
+          input: formatTokens(tokens.input),
+          read: formatTokens(tokens.cacheRead),
+          output: formatTokens(tokens.output),
+        }));
+      }
+      for (let index = 0; index < snapshot.rows.length; index += 1) {
+        const row = snapshot.rows[index];
+        const modelLabel = row.provider === '' ? row.model : row.provider + '/' + row.model;
+        const parts = [modelLabel + ' · ' + formatCost(row.cost, row.currency) + ' · ' + formatTokens(row.tokens) + ' tok'];
+        if (row.peakTokens > 0) parts.push(text('costPeak', { tokens: formatTokens(row.peakTokens), cost: formatCost(row.peakCost, row.currency) }));
+        if (row.offpeakTokens > 0) parts.push(text('costOffpeak', { tokens: formatTokens(row.offpeakTokens), cost: formatCost(row.offpeakCost, row.currency) }));
+        titleParts.push(parts.join(' · '));
+      }
+      const currencies = totals.map((entry) => entry.currency);
+      if (currencies.includes('CNY')) titleParts.push(text('costRatesDeepSeek'));
+      if (currencies.some((currency) => currency !== 'CNY')) titleParts.push(text('costRatesCatalog'));
+      titleParts.push(text('costNoModel'));
+      if (snapshot.unpriced.length > 0) titleParts.push(text('costUnpriced', { count: snapshot.unpriced.length }));
+      if (snapshot.updatedAt > 0) titleParts.push(text('updatedAt', { time: formatClock(snapshot.updatedAt) }));
+      if (snapshot.error) titleParts.push(text('costFailed'));
+      const tooltip = titleParts.join('\n');
+
+      return h(
+        'span',
+        { className: 'dsabp-anchor' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsabp-pill dsabp-cost',
+            title: tooltip,
+            'aria-label': tooltip,
+            'data-error': snapshot.error ? 'true' : undefined,
+            'data-busy': snapshot.busy ? 'true' : undefined,
+            onClick: () => {
+              store.refresh('manual');
+            },
+          },
+          h(CostIcon, null),
+          h('span', { className: 'dsabp-label' }, label),
+        ),
+      );
+    }
+
+    const MemoCostPill = React.memo(CostPill);
+
     /** Keeps a rendering failure inside this entry instead of blanking the dock. */
     class PillBoundary extends React.Component {
       constructor(props) {
@@ -644,20 +1223,28 @@ window.__ModuleLoader__.load({
       return h(PillBoundary, null, h(MemoBalancePill, props));
     }
 
+    function CostPillEntry(props) {
+      return h(PillBoundary, null, h(MemoCostPill, props));
+    }
+
     // -------------------------------------------------------------- plugin --
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
         const store = createStore(ctx);
+        const costStore = createCostStore(ctx);
         ctx.effect(
           () => () => {
             store.dispose();
+            costStore.dispose();
           },
           'account-balance-pill: store lifetime',
         );
         ctx.effect(() => ctx.locale.register(NS, dictionaries), 'account-balance-pill: dictionaries');
-        ctx.slots.inject(SLOT, () =>
-          ctx.slots.register(
+        // One slot injection for both entries: the dock is a list slot, so the
+        // two registrations compose in `order` rather than replacing.
+        ctx.slots.inject(SLOT, () => {
+          const disposeBalance = ctx.slots.register(
             {
               name: SLOT,
               id: ENTRY_ID,
@@ -666,8 +1253,27 @@ window.__ModuleLoader__.load({
               inject: () => ({ store }),
             },
             BalancePillEntry,
-          ),
-        );
+          );
+          // The cost pill sits right after the balance pill: both read money,
+          // and the dock's own `order` decides placement among all entries.
+          const disposeCost = ctx.slots.register(
+            {
+              name: SLOT,
+              id: COST_ENTRY_ID,
+              order: 6,
+              locale: NS,
+              inject: () => ({ store: costStore }),
+            },
+            CostPillEntry,
+          );
+          return () => {
+            try {
+              disposeCost();
+            } finally {
+              disposeBalance();
+            }
+          };
+        });
         // The account Remote is provided by a sibling client plugin; wait for it
         // without making the whole pill a hard dependent of it. Waiting on the
         // namespaced key too avoids a needless backoff tick when the transport

@@ -97,13 +97,19 @@ const remote = {
 };
 
 let captured = null;
+let capturedCost = null;
 const ctx = {
   get(key) { return key === 'remote' ? remote : undefined; },
   effect(callback) { const cleanup = callback(); if (typeof cleanup === 'function') cleanups.push(cleanup); return cleanup; },
   slotRegistrations: [],
   slots: {
     inject(owner, callback) { const cleanup = callback(); return typeof cleanup === 'function' ? cleanup : () => {}; },
-    register(options, component) { captured = { options, component }; ctx.slotRegistrations.push(options); return () => {}; },
+    register(options, component) {
+      ctx.slotRegistrations.push(options);
+      if (options.id === 'session-cost') capturedCost = { options, component };
+      else captured = { options, component };
+      return () => {};
+    },
   },
   locale: {
     getSnapshot() { return { active: 'zh' }; },
@@ -115,9 +121,10 @@ const ctx = {
 plugin.apply(ctx);
 assert.equal(createdStyles.length, 1, 'style tag injected once');
 assert.match(createdStyles[0].textContent, /dsabp-pill/);
-assert.equal(ctx.slotRegistrations.length, 1, 'one dock registration');
+assert.equal(ctx.slotRegistrations.length, 2, 'balance + cost dock registrations');
 assert.equal(ctx.localeNamespace, 'accountBalance', 'locale namespace registered');
 assert.ok(ctx.localeDictionaries.zh && ctx.localeDictionaries.en, 'zh + en dictionaries');
+assert.ok(ctx.localeDictionaries.zh.costLabel && ctx.localeDictionaries.en.costLabel, 'cost strings registered');
 assert.deepEqual(
   [...ctx.injectedDeps].sort(),
   [['remote'], ['remote.account']],
